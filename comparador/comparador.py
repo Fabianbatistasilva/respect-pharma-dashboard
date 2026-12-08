@@ -25,6 +25,7 @@ from monitor import (
     iso_now,
     load_config,
     normalize_product,
+    shape_catalog_products,
     normalize_text,
     number,
     render_template,
@@ -556,26 +557,26 @@ def load_shape_items(monitor_database: Path) -> tuple[list[dict[str, Any]], floa
     connection.close()
     rate = number(json.loads(metadata.get("payload:cotizacion", "0")))
     promos = json.loads(metadata.get("payload:promos", "null")) or []
-    return build_shape_items([json.loads(payload) for (payload,) in rows], promos), rate
+    daily = json.loads(metadata.get("payload:productosDia", "null")) or []
+    black = json.loads(metadata.get("payload:blackFriday", "null")) or []
+    return build_shape_items([json.loads(payload) for (payload,) in rows], promos, daily, black), rate
 
 
 def fetch_shape_items(url: str, timeout: int) -> tuple[list[dict[str, Any]], float]:
     payload = fetch_catalog(url, timeout)
-    products = [product for raw in payload["productos"] if (product := normalize_product(raw))["id"] > 0]
-    if len(products) < 100:
-        raise ValueError(f"Catálogo do Shape Total suspeito: somente {len(products)} produtos.")
-    return build_shape_items(products, payload.get("promos") or []), number(payload.get("cotizacion"))
+    items = build_shape_items(payload["productos"], payload.get("promos") or [],
+                              payload.get("productosDia") or [], payload.get("blackFriday") or [])
+    if len(items) < 100:
+        raise ValueError(f"Catálogo do Shape Total suspeito: somente {len(items)} produtos.")
+    return items, number(payload.get("cotizacion"))
 
 
-def build_shape_items(products: list[dict[str, Any]], promo_list: list[Any]) -> list[dict[str, Any]]:
-    # "Promos do dia": o site cobra esse preço no lugar do preço de catálogo.
-    promos = {
-        str(promo.get("productoId")): number(promo.get("precio"))
-        for promo in promo_list
-        if isinstance(promo, dict)
-    }
+def build_shape_items(products: list[dict[str, Any]], promo_list: list[Any],
+                      daily_list: list[Any] | None = None, black_list: list[Any] | None = None) -> list[dict[str, Any]]:
+    priced = shape_catalog_products({"productos": products, "promos": promo_list,
+                                    "productosDia": daily_list, "blackFriday": black_list})
     items = []
-    for product in products:
+    for product in priced.values():
         stock = {
             "CDE": integer(product.get("stock_cde")),
             "PJ": integer(product.get("stock_pj")),
@@ -595,18 +596,16 @@ def build_shape_items(products: list[dict[str, Any]], promo_list: list[Any]) -> 
                 "quantidade": product.get("qty", ""),
                 "dose": product.get("mg", ""),
                 "preco": number(product.get("precio")),
-                "preco_original": None,
+                "preco_original": product["precio_catalogo"] if product["precio_catalogo"] > product["precio"] else None,
+                "promocao": product.get("promocao", ""),
+                "black_friday": bool(product.get("black_friday")),
                 "atacado": [],
                 "estoque": total,
                 "estoque_detalhe": " · ".join(f"{branch} {amount}" for branch, amount in stock.items()),
                 "disponivel": total > 0,
-                "url": "https://shapetotal.com/",
+                "url": "https://shapetotal.com/black-friday" if product.get("black_friday") else "https://shapetotal.com/",
             }
         )
-        promo_price = promos.get(items[-1]["id"], 0)
-        if 0 < promo_price < items[-1]["preco"]:
-            items[-1]["preco_original"] = items[-1]["preco"]
-            items[-1]["preco"] = promo_price
     return items
 
 
@@ -780,6 +779,15 @@ def normalize_atacadobrasil(product: dict[str, Any]) -> dict[str, Any]:
         for minimum, value in zip(ATACADO_BR_TIERS, prices[1:])
         if value > 0 and value != price
     ]
+    original = None
+    campaign_price = number(product.get("cp"))
+    if campaign_price > 0:
+        # A API só devolve cp/cp2 para a campanha vigente. A página do produto confirma:
+        # Black Varejo = 1 a 9 un.; Black Atacado (cp2) = 10+ un., sem as faixas normais.
+        original = number(product.get("cd")) or price
+        price = campaign_price
+        wholesale = number(product.get("cp2"))
+        tiers = [{"min": 10, "preco": wholesale}] if wholesale > 0 and wholesale != price else []
     stock = integer(product.get("q"))
     sku = str(product.get("s") or "").strip()
     return {
@@ -797,7 +805,9 @@ def normalize_atacadobrasil(product: dict[str, Any]) -> dict[str, Any]:
         "dose": "",
         # Preço de 1 a 4 unidades (Varejo): o comparável com as outras lojas.
         "preco": price,
-        "preco_original": None,
+        "preco_original": original if original and original > price else None,
+        "promocao": str(product.get("cb") or "") if campaign_price > 0 else "",
+        "black_friday": campaign_price > 0 and product.get("cs") == "black-friday",
         "atacado": tiers,
         "estoque": stock,
         "estoque_detalhe": "",
@@ -1213,17 +1223,64 @@ def favorite_alerts(connection: sqlite3.Connection, changes: list[str]) -> list[
     return alerts
 
 
+# A partir de quantas PROMO (ou avisos de favorito) na fila elas saem juntas, e quantas cabem numa mensagem.
+GROUP_SINGLES_FROM = 4
+GROUP_SINGLES_SIZE = 30
+
+
+def group_promos(texts: list[str]) -> str:
+    """Várias "🔥 *PROMO* · Loja / [código] nome / De X por Y (-Z%) / histórico" numa lista só."""
+    lines = [f"🔥 *PROMOS* · {len(texts)} produto(s) com 20% ou mais de desconto", ""]
+    for text in texts:
+        parts = text.split("\n")
+        store = parts[0].split("·", 1)[1].strip() if "·" in parts[0] else ""
+        name = parts[1] if len(parts) > 1 else ""
+        # Na lista o "(o mínimo antes era ...)" repete o "De" da mesma linha: sai para caber mais itens.
+        details = " · ".join(re.sub(r"\s*\(o mínimo antes era .*\)$", "", part.strip()) for part in parts[2:] if part.strip())
+        lines.append(f"• {name} · {store}")
+        if details:
+            lines.append(f"   {details}")
+    return "\n".join(lines)
+
+
+def group_favorites(texts: list[str]) -> str:
+    """Vários "⭐ @pessoa mudou um favorito: ..." numa mensagem, mantendo a marcação de cada um."""
+    lines = [f"⭐ *Favoritos que mudaram* · {len(texts)} aviso(s)", ""]
+    for text in texts:
+        lines.append("• " + text.removeprefix("⭐ ").replace("\n", " "))
+    return "\n".join(lines)
+
+
 def deliver_single_messages(connection: sqlite3.Connection, config: dict[str, Any], logger: logging.Logger) -> None:
-    """Envia, uma por uma, as mensagens que não entram no aviso agrupado (PROMO e favoritos)."""
-    for row in list(connection.execute("SELECT * FROM mensagens_avulsas ORDER BY id LIMIT 20")):
-        logger.info("Mensagem avulsa:\n%s", row["texto"])
+    """Envia as mensagens que não entram no aviso agrupado (PROMO e favoritos).
+
+    Poucas saem uma por uma, como sempre. Quando há muitas de uma vez (Black Friday, troca de catálogo), as PROMO
+    viram uma lista só e os avisos de favorito outra, com todas as pessoas marcadas; cada mensagem leva até 30 itens.
+    """
+    rows = list(connection.execute("SELECT * FROM mensagens_avulsas ORDER BY id"))
+    promos = [row for row in rows if row["texto"].startswith("🔥 *PROMO*")]
+    favorites = [row for row in rows if row["mencoes"] and row not in promos]
+    batches: list[tuple[str, list[str] | None, list[int]]] = []
+    grouped: set[int] = set()
+    for kind, group, build in (("promo", promos, group_promos), ("favorito", favorites, group_favorites)):
+        if len(group) < GROUP_SINGLES_FROM:
+            continue
+        for start in range(0, len(group), GROUP_SINGLES_SIZE):
+            chunk = group[start:start + GROUP_SINGLES_SIZE]
+            people = sorted({person for row in chunk for person in json.loads(row["mencoes"] or "[]")}) or None
+            batches.append((build([row["texto"] for row in chunk]), people, [row["id"] for row in chunk]))
+            grouped.update(row["id"] for row in chunk)
+    singles = [row for row in rows if row["id"] not in grouped][:20]
+    batches += [(row["texto"], json.loads(row["mencoes"]) if row["mencoes"] else None, [row["id"]]) for row in singles]
+    for text, mentions, ids in batches:
+        logger.info("Mensagem avulsa (%s item(ns)):\n%s", len(ids), text)
         if config.get("whatsapp", {}).get("enabled", False):
             try:
-                send_text(config, row["texto"], json.loads(row["mencoes"]) if row["mencoes"] else None)
+                send_text(config, text, mentions)
             except Exception:
                 logger.exception("Falha ao enviar mensagem avulsa; será tentado novamente.")
                 return
-        connection.execute("DELETE FROM mensagens_avulsas WHERE id = ?", (row["id"],))
+        connection.executemany("DELETE FROM mensagens_avulsas WHERE id = ?", [(item,) for item in ids])
         connection.commit()
 
 

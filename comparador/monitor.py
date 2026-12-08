@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -71,6 +72,44 @@ def normalize_product(product: dict[str, Any]) -> dict[str, Any]:
 
 def format_price(value: float) -> str:
     return f"US$ {value:.2f}"
+
+
+def shape_catalog_products(payload: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Preços efetivos da vitrine: catálogo, promos, preço novo do dia e Black Friday."""
+    products = {}
+    for raw in payload["productos"]:
+        product = normalize_product(raw)
+        if product["id"] <= 0:
+            continue
+        # O banco local pode já conter o preço promocional; sempre recalcular a partir do catálogo.
+        product["precio_catalogo"] = number(raw.get("precio_catalogo"), product["precio"])
+        product["precio"] = product["precio_catalogo"]
+        products[product["id"]] = product
+    for key, id_key, price_key in [
+        ("promos", "productoId", "precio"),
+        ("productosDia", "id", "precioNuevo"),
+        ("blackFriday", "id", "precio"),
+    ]:
+        for offer in payload.get(key) or []:
+            if not isinstance(offer, dict):
+                continue
+            product = products.get(integer(offer.get(id_key)))
+            price = number(offer.get(price_key))
+            if product is None or not math.isfinite(price) or price <= 0:
+                continue
+            if key == "productosDia":
+                # O site substitui pelo precioNuevo, mesmo quando ele supera o preço comum.
+                product["precio"] = price
+                product["promocao"] = "Promo do dia"
+            elif key == "blackFriday":
+                if price < product["precio_catalogo"]:
+                    product["precio"] = min(product["precio"], price)
+                    product["black_friday"] = True
+                    product["promocao"] = "Black Friday"
+            elif price < product["precio"]:
+                product["precio"] = price
+                product["promocao"] = "Promoção"
+    return products
 
 
 def format_value(value: float, rate: float = 0) -> str:
@@ -373,6 +412,7 @@ def metadata_changes(
     changes: list[dict[str, Any]] = []
     monitored = [
         ("promos", "notify_promotions", "PROMOÇÕES: lista atualizada"),
+        ("blackFriday", "notify_promotions", "BLACK FRIDAY: lista e preços atualizados"),
         ("productosDia", "notify_daily_products", "PRODUTOS DO DIA: lista atualizada"),
         ("cotizacion", "notify_exchange_rate_changes", "CÂMBIO: cotação atualizada"),
     ]
@@ -500,11 +540,7 @@ def run_monitor(config_path: Path) -> int:
         connection.close()
         return 1
 
-    products = {
-        normalized["id"]: normalized
-        for raw in payload["productos"]
-        if (normalized := normalize_product(raw))["id"] > 0
-    }
+    products = shape_catalog_products(payload)
     if len(products) < 100:
         record_failure(connection, config, logger, f"Catálogo suspeito: somente {len(products)} produtos.")
         connection.close()
