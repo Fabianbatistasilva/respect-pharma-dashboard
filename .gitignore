@@ -42,3 +42,8 @@ __pycache__/
 Thumbs.db
 *.tmp
 *.bak
+
+# relatorios gerados e configuracao local de agentes
+outputs/
+reports/
+.claude/
