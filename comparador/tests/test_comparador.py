@@ -547,6 +547,68 @@ class HistoryTests(unittest.TestCase):
         self.assertNotIn("101", by_id)
         self.assertNotIn("102", by_id)
 
+    def test_atacado_reads_the_whole_store_except_tobacco_and_electronics_sections(self):
+        from unittest import mock
+
+        import comparador
+
+        def product(number, name, categories):
+            return {
+                "id": number, "name": name, "is_in_stock": True, "permalink": "https://loja/p",
+                "prices": {"price": "3500", "regular_price": "3500", "currency_minor_unit": 2, "currency_code": "USD"},
+                "categories": [{"slug": slug, "name": label} for slug, label in categories], "brands": [],
+            }
+
+        catalog = [product(number, f"PRODUTO {number} 10MG", [("pept", "PEPT.")]) for number in range(1, 21)]
+        catalog += [
+            # Seções que não são de farmácia no menu, mas têm produto de farmácia.
+            product(200, "NABOTA 200 UI", [("cosmeticos", "Cosméticos")]),
+            product(201, "OXYGEN KLOW 80MG &#8211; 01 VIAL", [("lancamentos-da-semana-2", "Lançamentos da Semana")]),
+            product(202, "BIOGENESIS MOTS-C 10MG", [("perfumes", "Perfumes")]),
+            product(203, "FINETOX TOXINA BOTULINICA 100 UI", [("estetica", "Estética"), ("cosmeticos", "Cosméticos")]),
+            # Seção de farmácia conhecida: o nome não passa pelo filtro de tabacaria.
+            product(204, "IGNITE SPRAY TADALAFIL 20MG", [("pept", "PEPT."), ("lancamentos-da-semana-2", "Lançamentos da Semana")]),
+            # Seção nova de tabacaria que ainda não está na lista de exclusão: o nome decide.
+            product(205, "VAPE JUICE MANGO 30ML", [("novidades-vape", "Novidades")]),
+        ]
+
+        class Response:
+            headers = {"X-WP-TotalPages": "1"}
+
+            def __init__(self, url):
+                self.page = int(url.rsplit("page=", 1)[1])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return json.dumps(catalog if self.page == 1 else []).encode()
+
+        urls = []
+
+        def urlopen(request, timeout=None):
+            urls.append(request.full_url)
+            return Response(request.full_url)
+
+        with mock.patch.object(comparador.urllib.request, "urlopen", urlopen):
+            found = comparador.fetch_atacado(
+                "https://loja/api", "832", 5, ["pept", "uncategorized"], ["pod", "vape", "juice"],
+                skip_sections=["pods", "eletronicos"],
+            )
+
+        self.assertIn("category=pods,eletronicos&category_operator=not_in&", urls[0])
+        by_id = {entry["id"]: entry for entry in found}
+        self.assertEqual(by_id["200"]["categoria"], "Cosméticos")
+        self.assertEqual(by_id["201"]["nome"], "OXYGEN KLOW 80MG - 01 VIAL")
+        self.assertEqual(by_id["202"]["categoria"], "Perfumes")
+        self.assertEqual(by_id["203"]["categoria"], "Cosméticos / Estética")
+        self.assertEqual(by_id["204"]["categoria"], "PEPT.")
+        self.assertNotIn("205", by_id)
+        self.assertEqual(len(found), 25)
+
     def test_mass_disappearance_is_not_treated_as_removal(self):
         connection = open_database(Path(":memory:"))
         full = [item(BYP, str(number), f"Produto {number}", "Marca") for number in range(40)]

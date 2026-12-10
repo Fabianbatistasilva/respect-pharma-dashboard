@@ -63,7 +63,8 @@ PANEL_NOTES = [
     "Atacado Brasil cobra por quantidade: o preço comparado é o de 1 a 4 unidades (Varejo). "
     "As faixas de 5+, 10+ e 50+ unidades aparecem logo abaixo do preço; a vitrine do site mostra a de 50+.",
     "No Atacado Brasil, produto sem estoque some da lista da loja; por isso ele aparece aqui como esgotado, não como removido.",
-    "Do Atacado Paraguai entram as seções Promoções, Tirzep, Reta, Pept. e Anabol do menu; seção vazia na loja não traz produto.",
+    "Do Atacado Paraguai entram todas as seções da loja menos as de tabacaria e eletrônicos "
+    "(Descartável, Pods, Líquidos, Nic Salt, Acessórios, Eletrônicos e Smartphone).",
 ]
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ComparadorLocal/1.0 (+personal-use)"
 
@@ -89,12 +90,16 @@ DEFAULTS = {
     # Endereço aberto pelo botão "Coletar agora" do painel (na versão publicada, a página do workflow).
     "refresh_url": None,
     "atacado_api_url": "https://atacadoparaguai.com.py/wp-json/wc/store/v1/products",
-    # Seções do menu da loja a monitorar. Uma seção vazia hoje entra sozinha quando a loja puser produtos nela.
+    # A loja inteira entra, menos estas seções (e as subseções delas): tabacaria e eletrônicos. Assim produto de
+    # farmácia posto em Cosméticos, Estética, Perfumes, Lançamentos ou numa seção nova não fica de fora.
+    # Lista vazia = só as seções de "atacado_sections".
+    "atacado_skip_sections": ["descartavel", "pods", "liquidos", "nic-salt", "acessorios", "eletronicos", "smartphone"],
+    # Seções de farmácia do menu: dão a categoria do produto no painel e o dispensam do filtro por nome.
     # "uncategorized" são os produtos que a loja cadastrou sem seção: não aparecem no menu, mas estão à venda.
     "atacado_sections": ["promocoes", "tirzep", "reta", "pept", "anabol", "uncategorized"],
-    # Entre os sem seção há itens de tabacaria; os que têm uma destas palavras no nome ficam de fora.
+    # Fora dessas seções pode haver item de tabacaria; os que têm uma destas palavras no nome ficam de fora.
     "atacado_skip_words": ["pod", "vape", "juice", "nic", "ignite"],
-    # Usado só se "atacado_sections" estiver vazio: categorias pelo número (832 = PEPT., 1511 = TIRZEP.).
+    # Usado só se as duas listas de seções estiverem vazias: categorias pelo número (832 = PEPT., 1511 = TIRZEP.).
     "atacado_category": "832,1511",
     # A cotação do dia aparece no cabeçalho de qualquer página da loja.
     "atacado_rate_url": "https://atacadoparaguai.com.py/",
@@ -687,19 +692,29 @@ def normalize_atacado(product: dict[str, Any]) -> dict[str, Any]:
 
 
 def fetch_atacado(
-    url: str, category: str, timeout: int, sections: list[str] | None = None, skip_words: list[str] | None = None
+    url: str,
+    category: str,
+    timeout: int,
+    sections: list[str] | None = None,
+    skip_words: list[str] | None = None,
+    skip_sections: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Baixa as seções inteiras; a "rolagem infinita" do site é esta mesma lista, página a página.
+    """Baixa a loja inteira menos as seções de fora; a "rolagem infinita" do site é esta mesma lista, página a página.
 
-    As seções vão pelo nome (a loja ignora as que estiverem vazias) e as páginas são pedidas ao mesmo tempo,
-    porque cada uma leva alguns segundos para a loja responder.
+    Com "skip_sections", vem tudo o que não está nelas (nem nas subseções delas): produto de farmácia posto numa
+    seção qualquer (Cosméticos, Perfumes, Lançamentos) ou numa seção nova também entra. Sem ela, só as seções de
+    "sections" (a loja ignora as que estiverem vazias). As páginas são pedidas ao mesmo tempo, porque cada uma leva
+    alguns segundos para a loja responder.
     """
     sections = list(sections or [])
-    query = ",".join(sections) if sections else category
+    if skip_sections:
+        query = f"category={','.join(skip_sections)}&category_operator=not_in"
+    else:
+        query = f"category={','.join(sections) if sections else category}"
 
     def fetch_page(page: int) -> tuple[list[dict[str, Any]], int]:
         request = urllib.request.Request(
-            f"{url}?category={query}&per_page=100&page={page}",
+            f"{url}?{query}&per_page=100&page={page}",
             headers={"Accept": "application/json", "User-Agent": USER_AGENT},
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -725,15 +740,18 @@ def fetch_atacado(
         if key not in items:
             continue
         # A seção do menu em que o produto está vira a categoria dele no painel ("TIRZEP.", "PEPT.", "Promoções").
-        own = [str(c.get("name") or "").strip() for c in raw.get("categories") or [] if c.get("slug") in sections]
+        categories = raw.get("categories") or []
+        own = [str(c.get("name") or "").strip() for c in categories if c.get("slug") in sections]
         if own:
             items[key]["categoria"] = " / ".join(sorted(set(own)))
-        elif not raw.get("categories"):
-            # Sem seção: a loja não diz o que é, então o nome decide se interessa.
-            if skipped & set(re.findall(r"[a-z0-9]+", normalize_text(items[key]["nome"]))):
-                del items[key]
-            else:
-                items[key]["categoria"] = "Sem seção"
+            continue
+        # Fora das seções de farmácia (ou sem seção) a loja não garante o que é, então o nome decide se interessa.
+        if skipped & set(re.findall(r"[a-z0-9]+", normalize_text(items[key]["nome"]))):
+            del items[key]
+        elif categories:
+            items[key]["categoria"] = " / ".join(sorted({html.unescape(str(c.get("name") or "")).strip() for c in categories}))
+        else:
+            items[key]["categoria"] = "Sem seção"
     if any(item.pop("moeda") != "USD" for item in items.values()):
         raise ValueError("Atacado Paraguai deixou de informar os preços em dólar.")
     if len(items) < 20:
@@ -1365,7 +1383,7 @@ def run(config_path: Path, send_alerts: bool = True) -> int:
         ATACADO: (
             lambda: fetch_atacado(
                 settings["atacado_api_url"], settings["atacado_category"], timeout, settings["atacado_sections"],
-                settings["atacado_skip_words"],
+                settings["atacado_skip_words"], settings["atacado_skip_sections"],
             ),
             lambda: fetch_atacado_rate(settings["atacado_rate_url"], timeout),
         ),
