@@ -56,6 +56,13 @@ class MatchingTests(unittest.TestCase):
 
         self.assertGreaterEqual(score(shape, byp), 0.85)
 
+    def test_reta_abbreviation_matches_retatrutide(self):
+        # O ByPharmacon escreve só "RETA"; as outras lojas, "Retatrutide"/"Retatrutida".
+        shape = item(SHAPE, 1, "VELTRANE RETATRUTIDE X 90 MG", "Veltrane")
+        byp = item(BYP, "a", "VELTRANE RETA 90MG DILUIDA", "Veltrane")
+
+        self.assertGreaterEqual(score(shape, byp), 0.62)
+
     def test_different_dose_does_not_match(self):
         shape = item(SHAPE, 1, "GEN RETATRUTIDE X 120 MG.", "Gen health")
         byp = item(BYP, "a", "GEN HEALTH RETATRUTIDE 60MG", "Gen Health")

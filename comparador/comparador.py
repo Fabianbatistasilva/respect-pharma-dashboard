@@ -220,6 +220,8 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
     "undecilato": ("undecilenato",),
     "undecanoato": ("undecilenato",),
     "retatrutide": ("retatrutida",),
+    # O ByPharmacon escreve só "RETA" (Synedica Reta, TNL Reta, Veltrane Reta).
+    "reta": ("retatrutida",),
     "retatrudide": ("retatrutida",),
     "retagen": ("retatrutida",),
     "tirzegen": ("tirzepatida",),
