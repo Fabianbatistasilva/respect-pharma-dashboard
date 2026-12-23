@@ -300,6 +300,99 @@ class AtacadoBrasilSiteNovoTests(unittest.TestCase):
         self.assertEqual(len(items), len([p for p in stock.values() if p["c"] == "Medicamentos"]))
         self.assertTrue(all(item["codigo"].startswith("AB-") for item in items))
 
+    @staticmethod
+    def store_api(stock, page_items, asked, failures=None):
+        """urlopen falso: a página da categoria traz `page_items`; a API devolve `stock` pelos IDs pedidos."""
+        import urllib.error
+
+        class Response:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
+
+        def urlopen(request, timeout=None):
+            url = request.full_url
+            asked.append(url)
+            if "/categoria/" in url:
+                if page_items is None:
+                    raise urllib.error.HTTPError(url, 500, "erro", {}, None)
+                payload = '0:["$","$L32",null,{"items":' + json.dumps(page_items) + "}]"
+                return Response(f"<script>self.__next_f.push([1,{json.dumps(payload)}])</script>".encode())
+            if failures and failures[0] > 0:
+                failures[0] -= 1
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            ids = [int(value) for value in url.split("ids=")[1].split(",")]
+            return Response({"rate": 5.71, "products": [stock[number] for number in ids if number in stock]})
+
+        return urlopen
+
+    @staticmethod
+    def product(number, group="Medicamentos"):
+        return {"id": number, "s": str(3000 + number), "n": f"Produto {number}", "b": "ZPHC", "c": group,
+                "g": "Hormônios", "p": [10, 9, 8, 7], "q": 5}
+
+    def test_takes_the_ids_from_the_category_page_with_few_requests(self):
+        from unittest import mock
+
+        import comparador
+
+        stock = {number: self.product(number) for number in range(5, 2700, 11)}
+        asked = []
+        urlopen = self.store_api(stock, list(stock.values()), asked)
+
+        with mock.patch.object(comparador.urllib.request, "urlopen", urlopen):
+            items, rate = comparador.fetch_atacadobrasil(
+                "https://loja/api/products", "medicamentos", 5, "https://loja/categoria/medicamentos"
+            )
+
+        self.assertEqual(len(items), len(stock))
+        self.assertEqual(rate, 5.71)
+        # Uma página e um pedido por bloco de 100 IDs, em vez de varrer todos os números.
+        self.assertEqual(len(asked), 1 + -(-len(stock) // 100))
+
+    def test_waits_and_retries_when_the_store_says_too_many_requests(self):
+        from unittest import mock
+
+        import comparador
+
+        stock = {number: self.product(number) for number in range(1, 60)}
+        asked = []
+        urlopen = self.store_api(stock, list(stock.values()), asked, failures=[2])
+        waits = []
+
+        with mock.patch.object(comparador.urllib.request, "urlopen", urlopen), mock.patch.object(comparador.time, "sleep", waits.append):
+            items, _ = comparador.fetch_atacadobrasil(
+                "https://loja/api/products", "medicamentos", 5, "https://loja/categoria/medicamentos"
+            )
+
+        self.assertEqual(len(items), len(stock))
+        self.assertEqual(len(waits), 2)
+
+    def test_scans_the_ids_when_the_category_page_fails(self):
+        from unittest import mock
+
+        import comparador
+
+        stock = {number: self.product(number) for number in range(1, 400, 3)}
+        asked = []
+        urlopen = self.store_api(stock, None, asked)
+
+        with mock.patch.object(comparador.urllib.request, "urlopen", urlopen), mock.patch.object(comparador.time, "sleep", lambda s: None):
+            items, _ = comparador.fetch_atacadobrasil(
+                "https://loja/api/products", "medicamentos", 5, "https://loja/categoria/medicamentos"
+            )
+
+        self.assertEqual(len(items), len(stock))
+        self.assertTrue(any("ids=2901," in url for url in asked))
+
     def test_history_follows_the_product_when_the_store_renumbers_it(self):
         connection = open_database(Path(":memory:"))
         connection.execute(

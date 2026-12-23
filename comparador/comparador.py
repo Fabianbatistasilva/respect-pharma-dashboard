@@ -11,6 +11,8 @@ import os
 import re
 import sqlite3
 import sys
+import time
+import urllib.error
 import urllib.request
 import webbrowser
 from datetime import datetime, timedelta
@@ -106,6 +108,9 @@ DEFAULTS = {
     # Site novo (desde 02/11/2026): a lista vem por IDs, em blocos, e já traz a cotação da loja.
     "atacadobrasil_api_url": "https://atacadobrasilpy.com/api/products",
     "atacadobrasil_group": "medicamentos",
+    # Página da categoria: traz os IDs de tudo o que tem estoque. Com ela, a coleta faz 1 + (IDs / 100) consultas
+    # em vez de varrer todos os números (umas 36 em rajada, que a loja passou a recusar com HTTP 429 em 14/12).
+    "atacadobrasil_category_url": "https://atacadobrasilpy.com/categoria/medicamentos",
     # Avisar no WhatsApp as mudanças das outras lojas (o monitor já avisa as do Shape Total).
     "notify_changes": True,
     "max_alert_items": 30,
@@ -836,36 +841,78 @@ def normalize_atacadobrasil(product: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-ATACADO_BR_BLOCK = 100  # IDs por consulta
-ATACADO_BR_MARGIN = 1000  # continua procurando até passar disso além do maior ID achado
+ATACADO_BR_BLOCK = 100  # IDs por consulta (a API ignora o que passar disso)
+ATACADO_BR_MARGIN = 1000  # na varredura, continua procurando até passar disso além do maior ID achado
+# Esperas (segundos) antes de tentar de novo quando a loja responde HTTP 429 (pedidos demais).
+ATACADO_BR_RETRY_WAITS = (5, 20, 60)
 
 
-def fetch_atacadobrasil(url: str, group: str, timeout: int) -> tuple[list[dict[str, Any]], float]:
+def atacadobrasil_page_ids(page: str) -> list[int]:
+    """IDs dos produtos que a página da categoria traz embutidos (payload do Next.js, "items":[{"id":...}])."""
+    pieces = re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', page)
+    payload = "".join(json.loads(f'"{piece}"') for piece in pieces)
+    decoder = json.JSONDecoder()
+    ids: list[int] = []
+    for found in re.finditer(r'"items":\[', payload):
+        try:
+            items, _ = decoder.raw_decode(payload, found.end() - 1)
+        except ValueError:
+            continue
+        ids.extend(integer(item.get("id")) for item in items if isinstance(item, dict))
+    return sorted({number_id for number_id in ids if number_id > 0})
+
+
+def fetch_atacadobrasil(
+    url: str, group: str, timeout: int, category_url: str | None = None
+) -> tuple[list[dict[str, Any]], float]:
     """Catálogo e cotação do site novo do Atacado Brasil.
 
-    A API não lista a loja inteira: devolve os produtos dos IDs pedidos (só os que têm estoque). Os IDs são
-    números em sequência, então a coleta pede blocos de 100 até passar com folga do maior ID existente, e fica
-    com os da categoria pedida. Cada resposta traz também a cotação da loja ("rate").
+    A API não lista a loja: devolve os produtos dos IDs pedidos (só os que têm estoque), 100 por consulta, e cada
+    resposta traz a cotação da loja ("rate"). Os IDs vêm da página da categoria; se ela falhar, a coleta varre os
+    números em sequência até passar com folga do maior ID existente. Os pedidos saem um de cada vez e, se a loja
+    responder 429, a coleta espera e tenta de novo.
     """
-    def fetch_block(start: int) -> tuple[list[dict[str, Any]], float]:
-        ids = ",".join(str(number_id) for number_id in range(start, start + ATACADO_BR_BLOCK))
-        request = urllib.request.Request(f"{url}?ids={ids}", headers={"Accept": "application/json", "User-Agent": USER_AGENT})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.load(response)
+    def fetch_ids(ids: list[int]) -> tuple[list[dict[str, Any]], float]:
+        request = urllib.request.Request(
+            f"{url}?ids={','.join(map(str, ids))}", headers={"Accept": "application/json", "User-Agent": USER_AGENT}
+        )
+        for wait in (*ATACADO_BR_RETRY_WAITS, None):
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    payload = json.load(response)
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code != 429 or wait is None:
+                    raise
+                time.sleep(wait)
         if not isinstance(payload, dict) or not isinstance(payload.get("products"), list):
             raise ValueError("Resposta do Atacado Brasil não contém a lista 'products'.")
         return payload["products"], number(payload.get("rate"))
 
     products: list[dict[str, Any]] = []
     rates: list[float] = []
-    scanned = 0
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    page_ids: list[int] = []
+    if category_url:
+        try:
+            request = urllib.request.Request(category_url, headers={"Accept": "text/html", "User-Agent": USER_AGENT})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                page_ids = atacadobrasil_page_ids(response.read().decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            page_ids = []
+    if len(page_ids) >= 30:
+        for first in range(0, len(page_ids), ATACADO_BR_BLOCK):
+            found, rate = fetch_ids(page_ids[first:first + ATACADO_BR_BLOCK])
+            products.extend(found)
+            rates.append(rate)
+    else:
+        scanned = 0
         while True:
             highest = max((integer(product.get("id")) for product in products), default=0)
             limit = -(-max(3000, highest + ATACADO_BR_MARGIN) // ATACADO_BR_BLOCK) * ATACADO_BR_BLOCK  # múltiplo do bloco
             if scanned >= limit or scanned >= 50_000:
                 break
-            for found, rate in pool.map(fetch_block, range(scanned + 1, limit + 1, ATACADO_BR_BLOCK)):
+            for start in range(scanned + 1, limit + 1, ATACADO_BR_BLOCK):
+                found, rate = fetch_ids(list(range(start, start + ATACADO_BR_BLOCK)))
                 products.extend(found)
                 rates.append(rate)
             scanned = limit
@@ -1390,7 +1437,9 @@ def run(config_path: Path, send_alerts: bool = True) -> int:
             lambda: fetch_atacado_rate(settings["atacado_rate_url"], timeout),
         ),
         # A cotação vem na mesma resposta do catálogo, como no Shape Total.
-        ATACADO_BR: (lambda: fetch_atacadobrasil(settings["atacadobrasil_api_url"], settings["atacadobrasil_group"], timeout), None),
+        ATACADO_BR: (lambda: fetch_atacadobrasil(
+            settings["atacadobrasil_api_url"], settings["atacadobrasil_group"], timeout, settings["atacadobrasil_category_url"]
+        ), None),
     }
     # Lojas de PDF: o último catálogo guardado. Sem cotação própria, usam a de outra loja (sem aviso: é o esperado).
     catalogs_folder = resolve_path(config_path, settings["catalogs_path"])

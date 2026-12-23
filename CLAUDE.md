@@ -11,7 +11,7 @@ Duas partes:
 npm ci; npm run install:browsers      # dependências e Chromium do Playwright
 npm test                              # 16 testes (node --test)
 npm run check                         # sintaxe dos scripts principais
-cd comparador; C:\Python314\python.exe -B -m unittest discover -s tests   # 57 testes, só precisa do fpdf2
+cd comparador; C:\Python314\python.exe -B -m unittest discover -s tests   # 60 testes, só precisa do fpdf2
 ```
 
 Os testes não acessam a rede.
